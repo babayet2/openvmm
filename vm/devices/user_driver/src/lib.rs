@@ -58,6 +58,13 @@ pub trait DeviceBacking: 'static + Send + Inspect {
     /// previous mappings. The last `cpu` value will be used as the target CPU.
     fn map_interrupt(&mut self, msix: u32, cpu: u32) -> anyhow::Result<DeviceInterrupt>;
 
+    fn map_interrupts(&mut self, requests: &[(u32, u32)]) -> anyhow::Result<Vec<DeviceInterrupt>> {
+        requests
+            .iter()
+            .map(|&(msix, cpu)| self.map_interrupt(msix, cpu))
+            .collect()
+    }
+
     /// Unmaps and disables all previously mapped interrupts.
     ///
     /// Default implementation is a no-op for backends that do not support interrupt unmapping.
@@ -91,4 +98,84 @@ pub trait DmaClient: Send + Sync + Inspect {
 
     /// Attach all previously allocated memory blocks.
     fn attach_pending_buffers(&self) -> anyhow::Result<Vec<MemoryBlock>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceBacking;
+    use super::DeviceRegisterIo;
+    use super::DmaClient;
+    use super::interrupt::DeviceInterrupt;
+    use super::interrupt::DeviceInterruptSource;
+    use inspect::Inspect;
+    use std::sync::Arc;
+
+    #[derive(Inspect)]
+    struct TestDevice {
+        #[inspect(skip)]
+        requests: Vec<(u32, u32)>,
+    }
+
+    #[derive(Inspect)]
+    struct TestRegisters;
+
+    impl DeviceRegisterIo for TestRegisters {
+        fn len(&self) -> usize {
+            0
+        }
+
+        fn read_u32(&self, _offset: usize) -> u32 {
+            unreachable!()
+        }
+
+        fn read_u64(&self, _offset: usize) -> u64 {
+            unreachable!()
+        }
+
+        fn write_u32(&self, _offset: usize, _data: u32) {
+            unreachable!()
+        }
+
+        fn write_u64(&self, _offset: usize, _data: u64) {
+            unreachable!()
+        }
+    }
+
+    impl DeviceBacking for TestDevice {
+        type Registers = TestRegisters;
+
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        fn map_bar(&mut self, _n: u8) -> anyhow::Result<Self::Registers> {
+            unreachable!()
+        }
+
+        fn dma_client(&self) -> Arc<dyn DmaClient> {
+            unreachable!()
+        }
+
+        fn max_interrupt_count(&self) -> u32 {
+            8
+        }
+
+        fn map_interrupt(&mut self, msix: u32, cpu: u32) -> anyhow::Result<DeviceInterrupt> {
+            self.requests.push((msix, cpu));
+            Ok(DeviceInterruptSource::new().new_target())
+        }
+    }
+
+    #[test]
+    fn bulk_interrupt_fallback_preserves_order() {
+        let mut device = TestDevice {
+            requests: Vec::new(),
+        };
+        let requests = [(3, 7), (1, 2), (3, 4)];
+
+        let interrupts = device.map_interrupts(&requests).unwrap();
+
+        assert_eq!(interrupts.len(), requests.len());
+        assert_eq!(device.requests, requests);
+    }
 }

@@ -785,22 +785,65 @@ impl AsFd for Device {
 
 /// Find the Linux irq number for the MSI-X `index` of the PCI device `pci_id`.
 pub fn find_msix_irq(pci_id: &str, index: u32) -> anyhow::Result<u32> {
-    let buffered = BufReader::new(File::open("/proc/interrupts")?);
+    Ok(find_msix_irqs(pci_id, &[index])?[0])
+}
 
-    let id = format!("vfio-msix[{}]({})", index, pci_id);
-    let match_str = buffered
-        .lines()
-        .map_while(Result::ok)
-        .find(|line| line.contains(&id))
-        .with_context(|| format!("cannot find interrupt {id} in /proc/interrupts"))?;
+pub fn find_msix_irqs(pci_id: &str, indices: &[u32]) -> anyhow::Result<Vec<u32>> {
+    find_msix_irqs_in(
+        BufReader::new(File::open("/proc/interrupts")?),
+        pci_id,
+        indices,
+    )
+}
 
-    // irq format is: <irq#:> cpu# <irq name>
-    let irq = match_str.trim_start().split(':').next().unwrap();
-    let irq: u32 = irq
-        .parse()
-        .with_context(|| format!("unexpected irq format {}. Expecting 'irq#:'", irq))?;
+fn find_msix_irqs_in(
+    buffered: impl BufRead,
+    pci_id: &str,
+    indices: &[u32],
+) -> anyhow::Result<Vec<u32>> {
+    let mut irqs = vec![None; indices.len()];
+    let suffix = format!("]({pci_id})");
 
-    Ok(irq)
+    for line in buffered.lines().map_while(Result::ok) {
+        let Some(marker) = line.find("vfio-msix[") else {
+            continue;
+        };
+        let index_start = marker + "vfio-msix[".len();
+        let Some(index_end_offset) = line[index_start..].find(']') else {
+            continue;
+        };
+        let index_end = index_start + index_end_offset;
+        if !line[index_end..].starts_with(&suffix) {
+            continue;
+        }
+        let Ok(index) = line[index_start..index_end].parse::<u32>() else {
+            continue;
+        };
+        let irq = line
+            .trim_start()
+            .split(':')
+            .next()
+            .context("missing irq delimiter")?
+            .parse()
+            .with_context(|| format!("unexpected irq format for MSI-X vector {index}"))?;
+        for (position, _) in indices
+            .iter()
+            .enumerate()
+            .filter(|(_, requested)| **requested == index)
+        {
+            irqs[position] = Some(irq);
+        }
+    }
+
+    indices
+        .iter()
+        .zip(irqs)
+        .map(|(&index, irq)| {
+            irq.with_context(|| {
+                format!("cannot find interrupt vfio-msix[{index}]({pci_id}) in /proc/interrupts")
+            })
+        })
+        .collect()
 }
 
 pub fn print_relevant_params() {
@@ -885,5 +928,39 @@ impl Drop for MappedRegion {
         unsafe {
             libc::munmap(self.addr, self.len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_msix_irqs_in;
+    use std::io::Cursor;
+
+    #[test]
+    fn finds_multiple_msix_irqs_in_one_scan() {
+        let interrupts = b"\
+     41: 0 0 0 vfio-msix[2](c05b:00:00.0)\n\
+     42: 0 0 0 vfio-msix[4](other)\n\
+     43: 0 0 0 vfio-msix[5](c05b:00:00.0)\n";
+
+        assert_eq!(
+            find_msix_irqs_in(Cursor::new(interrupts), "c05b:00:00.0", &[5, 2]).unwrap(),
+            vec![43, 41]
+        );
+    }
+
+    #[test]
+    fn reports_missing_msix_irq() {
+        let err = find_msix_irqs_in(
+            Cursor::new(b"41: vfio-msix[2](c05b:00:00.0)\n"),
+            "c05b:00:00.0",
+            &[2, 3],
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("cannot find interrupt vfio-msix[3](c05b:00:00.0)")
+        );
     }
 }

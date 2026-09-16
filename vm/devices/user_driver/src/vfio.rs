@@ -21,6 +21,7 @@ use pal_async::task::Spawn;
 use pal_async::task::Task;
 use pal_async::wait::PolledWait;
 use pal_event::Event;
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
+use std::time::Instant;
 use uevent::UeventListener;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX;
 use vfio_sys::IommuType;
@@ -78,6 +80,15 @@ struct InterruptState {
     target_cpu: Arc<AtomicU32>,
     #[inspect(skip)]
     _task: Task<()>,
+}
+
+struct PreparedInterrupt {
+    msix: u32,
+    name: String,
+    driver: VmTaskDriver,
+    event: PolledWait<Event>,
+    source: DeviceInterruptSource,
+    target_cpu: Arc<AtomicU32>,
 }
 
 impl Drop for VfioDevice {
@@ -217,6 +228,58 @@ impl VfioDevice {
         Ok(())
     }
 
+    fn prepare_interrupt(&self, msix: u32, cpu: u32) -> anyhow::Result<PreparedInterrupt> {
+        let name = format!("vfio-interrupt-{pci_id}-{msix}", pci_id = self.pci_id);
+        let driver = self
+            .driver_source
+            .builder()
+            .run_on_target(true)
+            .target_vp(cpu)
+            .build(&name);
+        let event =
+            PolledWait::new(&driver, Event::new()).context("failed to allocate polled wait")?;
+
+        Ok(PreparedInterrupt {
+            msix,
+            name,
+            driver,
+            event,
+            source: DeviceInterruptSource::new(),
+            target_cpu: Arc::new(AtomicU32::new(cpu)),
+        })
+    }
+
+    fn finish_interrupt(&self, prepared: PreparedInterrupt, irq: u32) -> InterruptState {
+        let PreparedInterrupt {
+            msix,
+            name,
+            driver,
+            event,
+            source,
+            target_cpu,
+        } = prepared;
+        let interrupt = source.new_target();
+        let task = driver.spawn(
+            name,
+            InterruptTask {
+                driver: driver.clone(),
+                target_cpu: target_cpu.clone(),
+                pci_id: self.pci_id.clone(),
+                msix,
+                irq,
+                event,
+                source,
+            }
+            .run(),
+        );
+
+        InterruptState {
+            interrupt,
+            target_cpu,
+            _task: task,
+        }
+    }
+
     pub fn read_config(&self, offset: u16) -> anyhow::Result<u32> {
         if offset as u64 > self.config_space.size - 4 {
             anyhow::bail!("invalid config offset");
@@ -348,8 +411,7 @@ impl DeviceBacking for VfioDevice {
             self.interrupts.resize_with(msix as usize + 1, || None);
         }
 
-        let interrupt = &mut self.interrupts[msix as usize];
-        if let Some(interrupt) = interrupt {
+        if let Some(interrupt) = &self.interrupts[msix as usize] {
             // The interrupt has been mapped before. Just retarget it to the new
             // CPU on the next interrupt, if needed.
             if interrupt.target_cpu.load(Relaxed) != cpu {
@@ -358,55 +420,136 @@ impl DeviceBacking for VfioDevice {
             return Ok(interrupt.interrupt.clone());
         }
 
-        let new_interrupt = {
-            let name = format!("vfio-interrupt-{pci_id}-{msix}", pci_id = self.pci_id);
-            let driver = self
-                .driver_source
-                .builder()
-                .run_on_target(true)
-                .target_vp(cpu)
-                .build(&name);
+        let prepared = self.prepare_interrupt(msix, cpu)?;
+        self.device
+            .map_msix(msix, [prepared.event.get().as_fd()])
+            .context("failed to map msix")?;
+        let irq =
+            vfio_sys::find_msix_irq(&self.pci_id, msix).context("failed to find irq for msix")?;
+        let new_interrupt = self.finish_interrupt(prepared, irq);
 
-            let event =
-                PolledWait::new(&driver, Event::new()).context("failed to allocate polled wait")?;
+        Ok(self.interrupts[msix as usize]
+            .insert(new_interrupt)
+            .interrupt
+            .clone())
+    }
 
-            let source = DeviceInterruptSource::new();
-            self.device
-                .map_msix(msix, [event.get().as_fd()])
-                .context("failed to map msix")?;
+    fn map_interrupts(&mut self, requests: &[(u32, u32)]) -> anyhow::Result<Vec<DeviceInterrupt>> {
+        if !requests.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return requests
+                .iter()
+                .map(|&(msix, cpu)| self.map_interrupt(msix, cpu))
+                .collect();
+        }
+        if requests
+            .iter()
+            .any(|&(msix, _)| msix >= self.msix_info.count)
+        {
+            anyhow::bail!("invalid msix index");
+        }
 
-            // The interrupt's CPU affinity will be set by the task when it
-            // starts. This can block the thread briefly, so it's better to do
-            // it on the target CPU.
-            let irq = vfio_sys::find_msix_irq(&self.pci_id, msix)
-                .context("failed to find irq for msix")?;
-
-            let target_cpu = Arc::new(AtomicU32::new(cpu));
-
-            let interrupt = source.new_target();
-
-            let task = driver.spawn(
-                name,
-                InterruptTask {
-                    driver: driver.clone(),
-                    target_cpu: target_cpu.clone(),
-                    pci_id: self.pci_id.clone(),
-                    msix,
-                    irq,
-                    event,
-                    source,
+        let total_start = Instant::now();
+        let mut outputs = vec![None; requests.len()];
+        let mut existing = Vec::new();
+        let prepare_start = Instant::now();
+        let mut prepared = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &(msix, cpu))| {
+                if let Some(interrupt) = self.interrupts.get(msix as usize).and_then(Option::as_ref)
+                {
+                    outputs[position] = Some(interrupt.interrupt.clone());
+                    existing.push((interrupt.target_cpu.clone(), cpu));
+                    None
+                } else {
+                    Some(
+                        self.prepare_interrupt(msix, cpu)
+                            .map(|prepared| (position, prepared)),
+                    )
                 }
-                .run(),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        tracing::info!(
+            pci_id = self.pci_id.as_ref(),
+            request_count = requests.len(),
+            new_count = prepared.len(),
+            elapsed_us = prepare_start.elapsed().as_micros() as u64,
+            "prepared vfio interrupt batch"
+        );
+
+        let ranges = contiguous_ranges(
+            &prepared
+                .iter()
+                .map(|(_, interrupt)| interrupt.msix)
+                .collect::<Vec<_>>(),
+        );
+        if ranges.len() > 1 {
+            return requests
+                .iter()
+                .map(|&(msix, cpu)| self.map_interrupt(msix, cpu))
+                .collect();
+        }
+        for range in ranges {
+            let batch = &prepared[range.clone()];
+            let start = batch[0].1.msix;
+            let ioctl_start = Instant::now();
+            self.device
+                .map_msix(
+                    start,
+                    batch
+                        .iter()
+                        .map(|(_, interrupt)| interrupt.event.get().as_fd()),
+                )
+                .context("failed to map msix batch")?;
+            tracing::info!(
+                pci_id = self.pci_id.as_ref(),
+                start,
+                count = range.len(),
+                elapsed_us = ioctl_start.elapsed().as_micros() as u64,
+                "mapped vfio interrupt batch"
             );
+        }
 
-            InterruptState {
-                interrupt,
-                target_cpu,
-                _task: task,
+        let irq_start = Instant::now();
+        let irqs = vfio_sys::find_msix_irqs(
+            &self.pci_id,
+            &prepared
+                .iter()
+                .map(|(_, interrupt)| interrupt.msix)
+                .collect::<Vec<_>>(),
+        )
+        .context("failed to find irqs for msix batch")?;
+        tracing::info!(
+            pci_id = self.pci_id.as_ref(),
+            count = irqs.len(),
+            elapsed_us = irq_start.elapsed().as_micros() as u64,
+            "discovered vfio interrupt batch irqs"
+        );
+
+        for ((position, prepared), irq) in prepared.drain(..).zip(irqs) {
+            let msix = prepared.msix;
+            let state = self.finish_interrupt(prepared, irq);
+            outputs[position] = Some(state.interrupt.clone());
+            if self.interrupts.len() <= msix as usize {
+                self.interrupts.resize_with(msix as usize + 1, || None);
             }
-        };
+            assert!(self.interrupts[msix as usize].replace(state).is_none());
+        }
+        for (target_cpu, cpu) in existing {
+            target_cpu.store(cpu, Relaxed);
+        }
 
-        Ok(interrupt.insert(new_interrupt).interrupt.clone())
+        tracing::info!(
+            pci_id = self.pci_id.as_ref(),
+            count = requests.len(),
+            elapsed_us = total_start.elapsed().as_micros() as u64,
+            "mapped vfio interrupt requests"
+        );
+
+        Ok(outputs
+            .into_iter()
+            .map(|interrupt| interrupt.expect("every interrupt request must produce a result"))
+            .collect())
     }
 
     fn unmap_all_interrupts(&mut self) -> anyhow::Result<()> {
@@ -422,6 +565,36 @@ impl DeviceBacking for VfioDevice {
         self.interrupts.clear();
 
         Ok(())
+    }
+}
+
+fn contiguous_ranges(values: &[u32]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for i in 1..values.len() {
+        if values[i] != values[i - 1] + 1 {
+            ranges.push(start..i);
+            start = i;
+        }
+    }
+    if !values.is_empty() {
+        ranges.push(start..values.len());
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contiguous_ranges;
+
+    #[test]
+    fn contiguous_interrupt_ranges() {
+        assert_eq!(contiguous_ranges(&[]), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(contiguous_ranges(&[1]), vec![0..1]);
+        assert_eq!(
+            contiguous_ranges(&[1, 2, 3, 5, 6, 9]),
+            vec![0..3, 3..5, 5..6]
+        );
     }
 }
 

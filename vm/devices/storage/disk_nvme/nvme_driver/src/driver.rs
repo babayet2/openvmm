@@ -1225,21 +1225,32 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             // pre-created (as done in the lazy path above).
             let mut sorted_io: Vec<_> = saved_state.worker_data.io.iter().collect();
             sorted_io.sort_by_key(|q| q.iv);
+            let interrupt_requests = sorted_io.iter().map(|q| (q.iv, q.cpu)).collect::<Vec<_>>();
+            tracing::info!(
+                count = interrupt_requests.len(),
+                ?pci_id,
+                "mapping restored queue interrupts"
+            );
+            let interrupts = worker
+                .device
+                .map_interrupts(&interrupt_requests)
+                .with_context(|| {
+                    format!(
+                        "failed to map {} restored queue interrupts for {}",
+                        interrupt_requests.len(),
+                        pci_id
+                    )
+                })?;
+            assert_eq!(interrupts.len(), sorted_io.len());
 
             worker.io = sorted_io
                 .into_iter()
-                .map(|q| -> Result<IoQueue<D>, anyhow::Error> {
+                .zip(interrupts)
+                .map(|(q, interrupt)| -> Result<IoQueue<D>, anyhow::Error> {
                     let qid = q.queue_data.qid;
                     let cpu = q.cpu;
                     tracing::info!(qid, cpu, iv = q.iv, ?pci_id, "restoring queue");
                     max_seen_qid = max_seen_qid.max(qid);
-                    let interrupt =
-                        worker.device.map_interrupt(q.iv, q.cpu).with_context(|| {
-                            format!(
-                                "failed to map interrupt for {}, cpu {}, iv {}",
-                                pci_id, q.cpu, q.iv
-                            )
-                        })?;
                     tracing::info!(qid, cpu, ?pci_id, "restoring queue: search for mem block");
                     let mem_block = restored_memory
                         .iter()
